@@ -20,23 +20,28 @@ use Throwable;
  *
  * Never lets a storage failure escape into the host application: every write
  * is caught, logged, and swallowed (unless
- * `laravel-trace.storage.database.swallow_exceptions` is disabled). After
- * the first failure this instance stops attempting further writes, since a
- * broken connection or missing table will not recover mid-request.
+ * `laravel-trace.storage.database.swallow_exceptions` is disabled, in which
+ * case every failure is rethrown as-is). A swallowed failure starts a
+ * {@see WriteCooldown}: writes are skipped - and lost - until it expires,
+ * then the next write is attempted again. That bounds an outage to one
+ * failed attempt per window for this recorder instead of one per write,
+ * and lets a long-lived worker recover without a restart. Throw mode
+ * ignores the cooldown entirely and never starts one.
  */
 final class DatabaseTraceRecorder implements TraceRecorder
 {
-    private bool $disabled = false;
-
     public function __construct(
         private readonly ConfigRepository $config,
         private readonly LoggerInterface $logger,
         private readonly TraceRecordMapper $mapper,
+        private readonly WriteCooldown $cooldown = new WriteCooldown,
     ) {}
 
     public function record(Trace $trace): void
     {
-        if ($this->disabled) {
+        $swallowExceptions = $this->swallowsExceptions();
+
+        if ($swallowExceptions && ! $this->cooldown->allows()) {
             return;
         }
 
@@ -49,19 +54,40 @@ final class DatabaseTraceRecorder implements TraceRecorder
                     ),
             );
         } catch (Throwable $exception) {
-            $this->disabled = true;
-
-            if (! ConfigBoolean::resolve($this->config->get(
-                'laravel-trace.storage.database.swallow_exceptions',
-                true,
-            ), true)) {
+            if (! $swallowExceptions) {
                 throw $exception;
             }
 
-            $this->logger->warning(
-                'laravel-trace: failed to persist a trace to the database.',
-                ['exception' => $exception],
-            );
+            // Tripped before logging, so anything the log handler records
+            // through this recorder is suppressed rather than attempted.
+            $this->cooldown->trip();
+
+            $this->warn('laravel-trace: failed to persist a trace to the database.', $exception);
+        }
+    }
+
+    private function swallowsExceptions(): bool
+    {
+        return ConfigBoolean::resolve($this->config->get(
+            'laravel-trace.storage.database.swallow_exceptions',
+            true,
+        ), true);
+    }
+
+    /**
+     * Logged inside {@see RecordsWithoutTracing} so a database-backed log
+     * handler's own queries are not traced. A logger that throws is
+     * swallowed too: the write failure is already being swallowed, and
+     * there is nowhere left to report the logger's own.
+     */
+    private function warn(string $message, Throwable $exception): void
+    {
+        try {
+            RecordsWithoutTracing::run(function () use ($message, $exception): void {
+                $this->logger->warning($message, ['exception' => $exception]);
+            });
+        } catch (Throwable) {
+            // Tracing must never break the host application.
         }
     }
 

@@ -296,6 +296,9 @@ either side of the dispatch.
 - A write to the `database` storage driver failing (bad connection, missing
   table) is logged and swallowed by default - see `storage.database.swallow_exceptions`
   below - so tracing failures never break the request or job being traced.
+  A swallowed failure pauses that recorder's writes for 10 seconds before it
+  tries again; see "Write failures and the 10-second cooldown" under
+  Database storage.
 - Reading (`TraceReader`/`SpanReader`) and pruning (`TracePruner`) failures
   are **not** swallowed; they propagate, since those are calls your own code
   makes deliberately rather than ambient instrumentation.
@@ -386,6 +389,61 @@ A storage write failure is logged and swallowed by default, so a database
 outage or a missing table never breaks the host application - set
 `swallow_exceptions` to `false` while debugging your setup to let it throw
 instead.
+
+#### Write failures and the 10-second cooldown
+
+When a write is swallowed, the recorder that failed (traces and spans each
+have their own) stops writing for 10 seconds, then tries again on its next
+write:
+
+- **Writes during the cooldown are dropped, not queued.** Nothing is
+  retried later, so traces or spans recorded in that window are missing
+  from storage, even if the database came back sooner. Expect partial span
+  trees around an outage.
+- **Recovery is automatic.** A long-lived `queue:work`/Horizon worker or
+  Artisan command picks up again without a restart. Expiry only allows the
+  next attempt: if that write fails too, a new 10-second window starts.
+- **It is not specific to the failing record.** A failure caused by one
+  record (for example a span whose trace was pruned at the same moment)
+  still pauses every write on that recorder for the window.
+- **A trace-write failure does not pause spans.** If a trace's first write
+  is lost but one of its spans is stored, the span recorder adds an
+  `unknown`/`running` placeholder trace row. When the trace's final write
+  gets through, it overwrites that placeholder with the real trace. If the
+  final write lands inside a cooldown too, the placeholder stays.
+- **The bound is per recorder instance.** A recorder writing sequentially
+  makes at most one swallowed failed attempt per 10 seconds, so it logs at
+  most one warning attempt per window. (A failing log handler is swallowed
+  as well, so not every attempt becomes a log record.) Each worker process
+  has its own recorders and cooldown. No guarantee is made for writes that
+  overlap concurrently, such as in coroutine runtimes.
+- **The window is timed on PHP's monotonic clock** (`hrtime()`), so a
+  system clock change cannot shorten or stretch it. If no reading can be
+  obtained, the cooldown fails open: every write is attempted, and every
+  swallowed failure is logged, until readings return. A window already
+  running then applies again for whatever time it has left.
+- **The warning is logged without tracing.** The log handler's own database
+  queries are not recorded as spans.
+- **Throw mode bypasses the cooldown.** With `swallow_exceptions` set to
+  `false`, every write is attempted, and every failure is rethrown as the
+  original exception, even inside a window started while swallowing was
+  on. Throw mode never starts a window and never ends one early. Switching
+  back to swallowing respects whatever window is still running. The setting
+  is read on every write, so a runtime `config()->set()` takes effect at
+  once.
+
+The database recorder writes through `storage.database.connection`. Known
+limitations, not handled yet:
+
+- If that is the same connection your code writes on, a failed trace write
+  inside your own `DB::transaction()` can abort that transaction on
+  PostgreSQL.
+- A span recorded for an already-pruned trace re-creates it as a placeholder.
+- Spans can be orphaned on connections that don't enforce foreign keys.
+- In throw mode, a span write that throws while the span is being closed
+  leaves the trace context pointing at that span instead of its parent.
+- Under Octane, how long a recorder (and therefore its cooldown) lives has
+  not been verified.
 
 ### Querying traces and spans
 

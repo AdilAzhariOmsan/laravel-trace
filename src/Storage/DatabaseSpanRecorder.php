@@ -29,22 +29,26 @@ use Throwable;
  * in that case; it stays `running` since only the owning service ever
  * completes it.
  *
- * Never lets a storage failure escape into the host application: see
- * {@see DatabaseTraceRecorder} for the same failure-isolation behaviour.
+ * Never lets a storage failure escape into the host application unless
+ * swallowing is disabled: see {@see DatabaseTraceRecorder} for the same
+ * failure-isolation and cooldown behaviour. This recorder owns its own
+ * {@see WriteCooldown}, so a failed span write never suppresses trace
+ * writes, and vice versa.
  */
 final class DatabaseSpanRecorder implements SpanRecorder
 {
-    private bool $disabled = false;
-
     public function __construct(
         private readonly ConfigRepository $config,
         private readonly LoggerInterface $logger,
         private readonly SpanRecordMapper $mapper,
+        private readonly WriteCooldown $cooldown = new WriteCooldown,
     ) {}
 
     public function record(Span $span): void
     {
-        if ($this->disabled) {
+        $swallowExceptions = $this->swallowsExceptions();
+
+        if ($swallowExceptions && ! $this->cooldown->allows()) {
             return;
         }
 
@@ -59,19 +63,15 @@ final class DatabaseSpanRecorder implements SpanRecorder
                     );
             });
         } catch (Throwable $exception) {
-            $this->disabled = true;
-
-            if (! ConfigBoolean::resolve($this->config->get(
-                'laravel-trace.storage.database.swallow_exceptions',
-                true,
-            ), true)) {
+            if (! $swallowExceptions) {
                 throw $exception;
             }
 
-            $this->logger->warning(
-                'laravel-trace: failed to persist a span to the database.',
-                ['exception' => $exception],
-            );
+            // Tripped before logging, so anything the log handler records
+            // through this recorder is suppressed rather than attempted.
+            $this->cooldown->trip();
+
+            $this->warn('laravel-trace: failed to persist a span to the database.', $exception);
         }
     }
 
@@ -85,6 +85,31 @@ final class DatabaseSpanRecorder implements SpanRecorder
                 'started_at' => $span->startedAt,
             ],
         );
+    }
+
+    private function swallowsExceptions(): bool
+    {
+        return ConfigBoolean::resolve($this->config->get(
+            'laravel-trace.storage.database.swallow_exceptions',
+            true,
+        ), true);
+    }
+
+    /**
+     * Logged inside {@see RecordsWithoutTracing} so a database-backed log
+     * handler's own queries are not traced. A logger that throws is
+     * swallowed too: the write failure is already being swallowed, and
+     * there is nowhere left to report the logger's own.
+     */
+    private function warn(string $message, Throwable $exception): void
+    {
+        try {
+            RecordsWithoutTracing::run(function () use ($message, $exception): void {
+                $this->logger->warning($message, ['exception' => $exception]);
+            });
+        } catch (Throwable) {
+            // Tracing must never break the host application.
+        }
     }
 
     private function connection(): ?string

@@ -2,6 +2,27 @@
 
 ## [Unreleased](https://github.com/AdilAzhariOmsan/laravel-trace/compare/v0.1.0...main)
 
+### Fixed
+
+- After a single write failure, the database storage driver no longer stops
+  recording for the rest of a long-lived process. Previously the first
+  failure, even a brief outage, disabled the trace or span recorder until
+  the `queue:work`/Horizon worker or Artisan command restarted. A failed
+  trace recorder also left every later trace that recorded spans stored
+  only as an `unknown`/`running` placeholder. Now a swallowed failure
+  pauses only the recorder that failed, for 10 seconds on the monotonic
+  clock, then the next write tries again. Writes during that window are
+  dropped, not retried. If no clock reading is available, writes are
+  attempted rather than suppressed. See the README's "Write failures and
+  the 10-second cooldown".
+- With `storage.database.swallow_exceptions` set to `false`, every write
+  failure is now rethrown. Previously only the first one was, and later
+  writes were silently skipped.
+- The warning logged for a swallowed write failure is no longer traced, so
+  a log handler's own database queries are not recorded as spans. A log
+  handler that throws while writing that warning no longer breaks the host
+  application.
+
 ## [v0.1.0](https://github.com/AdilAzhariOmsan/laravel-trace/releases/tag/v0.1.0) - 2026-11-08
 
 Initial pre-release.
