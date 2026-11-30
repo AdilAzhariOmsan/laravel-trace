@@ -8,7 +8,9 @@ use AdilAzhari\LaravelTrace\Retention\PruneCriteria;
 use AdilAzhari\LaravelTrace\Retention\PruneResult;
 
 /**
- * Removes terminal traces (and their spans) older than a cutoff.
+ * Removes terminal traces (and their spans) older than a cutoff, and
+ * running traces older than an optional, never-later running cutoff - see
+ * {@see PruneCriteria}.
  *
  * A dedicated destructive lifecycle port, deliberately separate from
  * {@see TraceReader} / {@see SpanReader} (read) and {@see TraceRecorder} /

@@ -159,3 +159,110 @@ it('matches nothing on a second run once the first exhausted eligible traces', f
     expect($second->tracesMatched)->toBe(0)
         ->and($second->spansMatched)->toBe(0);
 });
+
+// --- H. Running traces (opt-in grace) -----------------------------------------
+
+$runningCutoff = $cutoff->modify('-1 day');
+
+it('prunes a running trace started one microsecond before the running cutoff', function () use ($cutoff, $runningCutoff): void {
+    [$pruner, $traceStore] = inMemoryPruner();
+
+    $traceStore->put(makeTrace(status: TraceStatus::Running, startedAt: $runningCutoff->modify('-1 microsecond')));
+
+    $result = $pruner->prune(new PruneCriteria($cutoff, runningCutoff: $runningCutoff));
+
+    expect($result->tracesMatched)->toBe(1)
+        ->and($traceStore->all())->toHaveCount(0);
+});
+
+it('retains a running trace started exactly at the running cutoff', function () use ($cutoff, $runningCutoff): void {
+    [$pruner, $traceStore] = inMemoryPruner();
+
+    $traceStore->put(makeTrace(status: TraceStatus::Running, startedAt: $runningCutoff));
+
+    $result = $pruner->prune(new PruneCriteria($cutoff, runningCutoff: $runningCutoff));
+
+    expect($result->tracesMatched)->toBe(0)
+        ->and($traceStore->all())->toHaveCount(1);
+});
+
+it('retains a running trace inside the grace period even when it is older than the retention cutoff', function () use ($cutoff, $runningCutoff): void {
+    [$pruner, $traceStore] = inMemoryPruner();
+
+    $startedAt = $runningCutoff->modify('+1 hour');
+    $running = makeTrace(status: TraceStatus::Running, startedAt: $startedAt);
+    $traceStore->put($running);
+    $traceStore->put(makeTrace(status: TraceStatus::Completed, startedAt: $startedAt));
+
+    $result = $pruner->prune(new PruneCriteria($cutoff, runningCutoff: $runningCutoff));
+
+    expect($result->tracesMatched)->toBe(1)
+        ->and($traceStore->all())->toBe([$running]);
+});
+
+it('leaves terminal eligibility unchanged when a running cutoff is set', function () use ($cutoff, $runningCutoff): void {
+    [$pruner, $traceStore] = inMemoryPruner();
+
+    $traceStore->put(makeTrace(status: TraceStatus::Completed, startedAt: $cutoff));
+    $traceStore->put(makeTrace(status: TraceStatus::Failed, startedAt: $cutoff, withError: true));
+    $traceStore->put(makeTrace(status: TraceStatus::Completed, startedAt: $cutoff->modify('-1 microsecond')));
+    $traceStore->put(makeTrace(status: TraceStatus::Failed, startedAt: $cutoff->modify('-1 microsecond'), withError: true));
+
+    $result = $pruner->prune(new PruneCriteria($cutoff, runningCutoff: $runningCutoff));
+
+    expect($result->tracesMatched)->toBe(2)
+        ->and($traceStore->all())->toHaveCount(2);
+});
+
+it('removes the spans of a pruned running trace and keeps those of a protected one', function () use ($cutoff, $runningCutoff): void {
+    [$pruner, $traceStore, $spanStore] = inMemoryPruner();
+
+    $abandonedId = TraceId::generate();
+    $recentId = TraceId::generate();
+
+    $traceStore->put(makeTrace(id: $abandonedId, status: TraceStatus::Running, startedAt: $runningCutoff->modify('-1 day')));
+    $traceStore->put(makeTrace(id: $recentId, status: TraceStatus::Running, startedAt: $runningCutoff->modify('+1 hour')));
+
+    $abandonedSpan = makeSpan($abandonedId, 'abandoned-span');
+    $recentSpan = makeSpan($recentId, 'recent-span');
+    $spanStore->put($abandonedSpan);
+    $spanStore->put($recentSpan);
+
+    $result = $pruner->prune(new PruneCriteria($cutoff, runningCutoff: $runningCutoff));
+
+    expect($result->tracesMatched)->toBe(1)
+        ->and($result->spansMatched)->toBe(1)
+        ->and($spanStore->get($abandonedSpan->id->value))->toBeNull()
+        ->and($spanStore->get($recentSpan->id->value))->not->toBeNull();
+});
+
+it('walks mixed terminal and running traces across chunks without revisiting or skipping any', function (bool $dryRun) use ($cutoff, $runningCutoff): void {
+    [$pruner, $traceStore] = inMemoryPruner();
+
+    $eligible = [];
+    $retained = [];
+
+    foreach (range(1, 4) as $i) {
+        foreach ([
+            [true, makeTrace(status: TraceStatus::Completed, startedAt: $cutoff->modify('-2 days'))],
+            [false, makeTrace(status: TraceStatus::Running, startedAt: $runningCutoff->modify('+1 hour'))],
+            [true, makeTrace(status: TraceStatus::Running, startedAt: $runningCutoff->modify('-1 day'))],
+            [false, makeTrace(status: TraceStatus::Failed, startedAt: $cutoff->modify('+1 day'), withError: true)],
+        ] as [$isEligible, $trace]) {
+            $traceStore->put($trace);
+            $isEligible ? $eligible[] = $trace->id->value : $retained[] = $trace->id->value;
+        }
+    }
+
+    $result = $pruner->prune(new PruneCriteria($cutoff, chunkSize: 3, dryRun: $dryRun, runningCutoff: $runningCutoff));
+
+    $expectedRemaining = $dryRun ? [...$eligible, ...$retained] : $retained;
+    sort($expectedRemaining);
+
+    $remaining = array_map(static fn ($trace): string => $trace->id->value, $traceStore->all());
+    sort($remaining);
+
+    expect($result->tracesMatched)->toBe(8)
+        ->and($result->chunksProcessed)->toBe(3)
+        ->and($remaining)->toBe($expectedRemaining);
+})->with(['real run' => false, 'dry run' => true]);

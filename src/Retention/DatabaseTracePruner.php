@@ -7,13 +7,23 @@ namespace AdilAzhari\LaravelTrace\Retention;
 use AdilAzhari\LaravelTrace\Contracts\TracePruner;
 use AdilAzhari\LaravelTrace\Models\SpanRecord;
 use AdilAzhari\LaravelTrace\Models\TraceRecord;
+use AdilAzhari\LaravelTrace\Storage\DatabaseSpanRecorder;
 use AdilAzhari\LaravelTrace\Storage\RecordsWithoutTracing;
 use AdilAzhari\LaravelTrace\Trace\TraceStatus;
+use DateTimeImmutable;
+use DateTimeZone;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Database\Eloquent\Builder;
 
 /**
  * Prunes terminal traces (and their spans) from `laravel_traces` /
- * `laravel_trace_spans`.
+ * `laravel_trace_spans`, plus running traces when the criteria carry a
+ * running cutoff.
+ *
+ * A running row is not necessarily abandoned: it may belong to work that
+ * is still in progress, or be an `unknown` placeholder the span recorder
+ * created for a propagated trace. Once pruned, a later write for the same
+ * trace re-creates it (see {@see DatabaseSpanRecorder}).
  *
  * Walks a deterministic `id`-ordered keyset cursor rather than repeatedly
  * re-selecting the first page - required for dry-run, which must advance
@@ -98,15 +108,29 @@ final readonly class DatabaseTracePruner implements TracePruner
      */
     private function nextChunk(PruneCriteria $criteria, ?string $afterId): array
     {
+        $cutoff = $this->boundTimestamp($criteria->cutoff);
+        $runningCutoff = $criteria->runningCutoff === null
+            ? null
+            : $this->boundTimestamp($criteria->runningCutoff);
+
+        // Both status branches are grouped so the keyset cursor below
+        // applies to each of them, not just the last one.
         $query = TraceRecord::on($this->connection())
-            ->whereIn('status', array_map(
-                static fn (TraceStatus $status): string => $status->value,
-                self::ELIGIBLE_STATUSES,
-            ))
-            // Bound explicitly rather than relying on the query grammar's
-            // default datetime format, which drops microseconds; the
-            // cutoff must be compared at the same precision it was stored.
-            ->where('started_at', '<', $criteria->cutoff->format('Y-m-d H:i:s.u'));
+            ->where(function (Builder $eligible) use ($cutoff, $runningCutoff): void {
+                $eligible->where(function (Builder $terminal) use ($cutoff): void {
+                    $terminal->whereIn('status', array_map(
+                        static fn (TraceStatus $status): string => $status->value,
+                        self::ELIGIBLE_STATUSES,
+                    ))->where('started_at', '<', $cutoff);
+                });
+
+                if ($runningCutoff !== null) {
+                    $eligible->orWhere(function (Builder $running) use ($runningCutoff): void {
+                        $running->where('status', TraceStatus::Running->value)
+                            ->where('started_at', '<', $runningCutoff);
+                    });
+                }
+            });
 
         if ($afterId !== null) {
             $query->where('id', '>', $afterId);
@@ -119,6 +143,28 @@ final readonly class DatabaseTracePruner implements TracePruner
             ->all();
 
         return $ids;
+    }
+
+    /**
+     * A cutoff as the string `started_at` is compared against.
+     *
+     * `started_at` is stored as wall-clock time with no offset: the model
+     * formats each timestamp in its own timezone, and every timestamp the
+     * package records is created in the PHP default timezone (Laravel's
+     * `app.timezone`), which is also the timezone the model reads stored
+     * values back in. So the cutoff is moved to that timezone first - the
+     * same instant, read on the same clock as the stored values - rather
+     * than formatted in whatever offset the caller gave it.
+     *
+     * Bound explicitly rather than relying on the query grammar's default
+     * datetime format, which drops microseconds; a cutoff must be compared
+     * at the same precision it was stored.
+     */
+    private function boundTimestamp(DateTimeImmutable $cutoff): string
+    {
+        return $cutoff
+            ->setTimezone(new DateTimeZone(date_default_timezone_get()))
+            ->format('Y-m-d H:i:s.u');
     }
 
     private function connection(): ?string

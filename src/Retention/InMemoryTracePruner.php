@@ -21,8 +21,11 @@ use AdilAzhari\LaravelTrace\Tracing\InMemoryTraceStore;
  *
  * Eligibility mirrors {@see DatabaseTracePruner} exactly: a terminal trace
  * ({@see TraceStatus::Completed} or {@see TraceStatus::Failed}) started
- * strictly before the cutoff. A {@see TraceStatus::Running} trace is never
- * pruned, however old.
+ * strictly before the cutoff, or - only when the criteria carry a running
+ * cutoff - a {@see TraceStatus::Running} trace started strictly before
+ * that. Without a running cutoff a running trace is never pruned, however
+ * old. This store has no placeholder traces, so spans whose trace was
+ * never stored here are not matched by either rule.
  */
 final readonly class InMemoryTracePruner implements TracePruner
 {
@@ -85,6 +88,10 @@ final readonly class InMemoryTracePruner implements TracePruner
 
     private function isEligible(Trace $trace, PruneCriteria $criteria): bool
     {
+        if ($trace->status === TraceStatus::Running) {
+            return $criteria->runningCutoff !== null && $trace->startedAt < $criteria->runningCutoff;
+        }
+
         return in_array($trace->status, [TraceStatus::Completed, TraceStatus::Failed], true)
             && $trace->startedAt < $criteria->cutoff;
     }

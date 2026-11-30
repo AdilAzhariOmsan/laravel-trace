@@ -51,10 +51,20 @@ return [
             /*
              * Traces (and their spans) older than this many days are
              * eligible for pruning. Only terminal traces (completed or
-             * failed) are ever pruned - a still-running trace is never
-             * deleted, however old.
+             * failed) are pruned by this rule; running traces are governed
+             * by running_grace_hours below.
              */
             'days' => env('LARAVEL_TRACE_RETENTION_DAYS', 7),
+
+            /*
+             * Opt-in pruning of traces still marked running. Null (the
+             * default) never prunes a running trace, however old. A whole
+             * number of elapsed hours (1 to 876000) also prunes running
+             * traces started before both the retention cutoff and this many
+             * hours ago. A running trace is not necessarily abandoned: set
+             * this longer than your longest request, job or command.
+             */
+            'running_grace_hours' => env('LARAVEL_TRACE_RETENTION_RUNNING_GRACE_HOURS'),
 
             /*
              * How many traces the pruner deletes per batch. Bounds how long

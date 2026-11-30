@@ -2,8 +2,34 @@
 
 ## [Unreleased](https://github.com/AdilAzhariOmsan/laravel-trace/compare/v0.1.0...main)
 
+### Added
+
+- Opt-in pruning of traces still marked `running`, such as those left by a
+  crashed process or by propagated-trace placeholders. Set
+  `storage.retention.running_grace_hours`
+  (`LARAVEL_TRACE_RETENTION_RUNNING_GRACE_HOURS`) to a whole number of
+  hours, and `laravel-trace:prune` also deletes running traces started
+  before both the retention cutoff and that many elapsed hours ago, even
+  across a daylight-saving change. The default,
+  `null`, keeps the previous behaviour: running traces are never pruned.
+  Invalid values make the command exit without pruning. A running trace is
+  not necessarily abandoned, so choose a grace period longer than your
+  longest request, job or command. See the README's "Pruning running
+  traces" for the races with in-flight writes.
+- `PruneCriteria` accepts an optional trailing `runningCutoff`. A value
+  later than `cutoff` is clamped to `cutoff`.
+
 ### Fixed
 
+- The database storage driver now prunes at the instant a cutoff
+  represents. It used to compare the cutoff's wall-clock digits and ignore
+  its timezone offset, so `--before` with an offset (for example
+  `2026-06-01T05:00:00+05:00`), or a `PruneCriteria` cutoff in a timezone
+  other than `app.timezone`, could prune completed/failed traces hours too
+  early or too late. Cutoffs are now converted to the application timezone
+  `started_at` is stored in. Stored timestamps still carry no offset, so
+  rows from a daylight-saving fall-back hour remain ambiguous; see the
+  README's "Pruning old traces".
 - After a single write failure, the database storage driver no longer stops
   recording for the rest of a long-lived process. Previously the first
   failure, even a brief outage, disabled the trace or span recorder until

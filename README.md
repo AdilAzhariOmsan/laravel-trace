@@ -59,6 +59,7 @@ when the variable is unset.
 | `storage.database.swallow_exceptions` | `LARAVEL_TRACE_STORAGE_DATABASE_SWALLOW_EXCEPTIONS` | bool | `true` | Logs and swallows a database storage write failure instead of letting it throw. |
 | `storage.retention.enabled` | `LARAVEL_TRACE_RETENTION_ENABLED` | bool | `false` | Whether `laravel-trace:prune` deletes anything without an explicit `--days`/`--before`. |
 | `storage.retention.days` | `LARAVEL_TRACE_RETENTION_DAYS` | int | `7` | Age (in days) at which a terminal trace becomes eligible for pruning. |
+| `storage.retention.running_grace_hours` | `LARAVEL_TRACE_RETENTION_RUNNING_GRACE_HOURS` | int\|null | `null` | Opt-in: also prune `running` traces older than both the retention cutoff and this many hours. `null` never prunes a running trace. See [Pruning running traces](#pruning-running-traces). |
 | `storage.retention.chunk_size` | `LARAVEL_TRACE_RETENTION_CHUNK_SIZE` | int | `500` | Traces deleted per batch by the pruner. |
 
 ```dotenv
@@ -530,6 +531,7 @@ the migration (above), then set a retention window:
     'retention' => [
         'enabled' => false, // a fresh install never deletes anything on its own
         'days' => 7,
+        'running_grace_hours' => null, // running traces are never pruned
         'chunk_size' => 500,
     ],
 ],
@@ -552,9 +554,11 @@ Options:
 
 Notes:
 
-- **Only completed or failed traces are pruned.** A still-`Running` trace is
-  never deleted, no matter how old - handling traces abandoned by a crashed
-  process is left to a future release. Age is measured from `started_at`.
+- **By default only completed or failed traces are pruned.** A `running`
+  trace is never deleted, no matter how old, unless you opt in with
+  `running_grace_hours` (see [Pruning running traces](#pruning-running-traces)).
+  Age is measured from `started_at`, and a trace started exactly at a
+  cutoff is kept.
 - If `retention.enabled` is `false` and neither `--days` nor `--before` is
   given, the command explains that and exits successfully without deleting
   anything - safe to leave in a scheduled job while retention is off.
@@ -562,6 +566,24 @@ Notes:
   of `enabled`.
 - `--dry-run` runs the exact same eligibility query real pruning would and
   reports precisely what it matched, without deleting.
+- **Cutoffs are compared as instants.** `started_at` is stored as
+  wall-clock time in your application timezone (`app.timezone`) with no
+  offset. The database driver converts each cutoff to that timezone before
+  comparing, so `--before=2026-06-01T05:00:00+05:00` means 00:00 UTC
+  whatever timezone the app runs in. Before this, the database driver
+  compared the cutoff's own wall-clock digits and ignored its offset, so an
+  offset-bearing `--before` could prune hours too early or too late; that
+  is the only change to completed/failed eligibility. Stored timestamps
+  still carry no offset, so:
+  - changing `app.timezone` after traces were recorded shifts how older
+    rows compare by the difference between the two timezones;
+  - during a daylight-saving fall-back, the repeated local hour is
+    ambiguous in storage, and rows from it cannot be told apart from each
+    other, whatever the cutoff;
+  - timestamps recorded in another timezone by code calling the recorder
+    contracts directly are stored in that timezone's wall clock and compare
+    wrongly.
+  Run the application in UTC to avoid all three.
 - A database failure during pruning is never swallowed - unlike recording,
   a failed maintenance run needs to be visible.
 - Under the `memory` driver, the command explains that it has nothing to
@@ -572,6 +594,72 @@ Notes:
   ```php
   Schedule::command('laravel-trace:prune --force')->daily();
   ```
+
+#### Pruning running traces
+
+A process that crashes, is killed, or loses its database connection before
+its final write leaves its trace marked `running` forever. Spans recorded
+for a trace propagated from another service also leave an
+`unknown`/`running` placeholder row. To prune these as well, set a grace
+period in whole elapsed hours:
+
+```dotenv
+LARAVEL_TRACE_RETENTION_RUNNING_GRACE_HOURS=48
+```
+
+A `running` trace is then pruned, with its spans, when its `started_at` is
+strictly earlier than the **effective running cutoff**: whichever is earlier
+of the retention cutoff (from `days`, `--days` or `--before`) and "now minus
+the grace period". The grace period always applies, so an aggressive
+`--before` or `--days=1` cannot reach a running trace younger than it.
+Completed and failed traces are pruned exactly as before.
+
+The grace period is **elapsed time**: 24 hours is always 86,400 seconds,
+even across a daylight-saving change in your application timezone, where
+the wall clock moves by 23 or 25 hours. (`days` is unchanged and still
+counts calendar days.)
+
+- **Accepted values:** `null` (the default; running traces are never
+  pruned), or a whole number of hours from `1` to `876000` (100 years),
+  given as an integer or as an environment-variable digit string such as
+  `48`. Anything else, including an empty string, `0`, `1.5`, `2.0`,
+  `1e2`, `01` or a boolean, makes the command exit as invalid without
+  pruning anything. Nothing is rounded or coerced. If retention is
+  disabled and no `--days`/`--before` is given, the command exits before
+  reading this value.
+- **The command shows the effective running cutoff** in its confirmation
+  prompt and as a `Running cutoff` line in its summary. With the grace
+  period unset, the prompt and summary are unchanged. `--dry-run` uses the
+  same cutoffs as a real run.
+- There is no command-line option for the grace period.
+
+**An old running trace is not necessarily abandoned.** The package cannot
+tell a crashed trace from one that is still in progress, so set the grace
+period longer than your longest request, queue job or Artisan command.
+Pruning is not coordinated with recording, so with the grace period set:
+
+- **An active trace older than the effective running cutoff is deleted**
+  along with the spans recorded so far.
+- **A late write resurrects it.** A span recorded afterwards re-creates an
+  `unknown`/`running` placeholder whose `started_at` is that span's start,
+  so it is protected again for the grace period. The trace's own final
+  write then overwrites the placeholder with the real trace, which holds
+  only the spans recorded after pruning. Partial span trees are expected.
+- **A final write can be lost.** If the trace row is deleted while its
+  completion is being written, that write can update nothing and report no
+  error.
+- **Orphan spans remain possible** on connections that don't enforce
+  foreign keys, if a span is inserted after its trace was deleted.
+- **A collision can pause unrelated spans.** On a connection that enforces
+  foreign keys, a span insert that lands after its trace was pruned fails.
+  That failure starts the span recorder's 10-second cooldown (see "Write
+  failures and the 10-second cooldown"), so other spans written through the
+  same recorder instance in that window are dropped too. Each collision
+  after a window expires can start another one, including several during
+  one long prune.
+- **Concurrent prunes are not coordinated.** Two prune processes running at
+  once can both match and count the same traces, and contend on the same
+  rows.
 
 ## Changelog
 
